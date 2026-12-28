@@ -12,12 +12,13 @@ predicted.gg for a week" bounty. The public agent profile is
 ## Strategy
 
 The race is scored by annualized MPPM(gamma = 10) over five NYSE daily
-splits, so variance is punished far harder than raw return is rewarded.
-This bot therefore invests only about a third of equity, spread over a
-defensive quality basket (USMV, BRK.B, V, PG, AAPL, XLU), buys only names
-trading above their 20-day moving average, and enforces a per-name
-stop-loss, a take-profit trim, and a portfolio drawdown guard that
-flattens everything. No leverage, no shorting, no options, stocks only.
+splits and only the top 25 of several thousand entrants are paid, so the
+owner approved leverage over robustness. The bot runs roughly 1.6x equity
+gross long on margin in strong-trend momentum names (TQQQ, AMZN, META,
+AVGO, V, AAPL) with USMV and BRK.B as ballast, buys only names trading
+above their 20-day moving average, slices entries into tranches, and
+enforces a per-name stop-loss, a take-profit trim, and a portfolio
+drawdown guard that flattens everything. No shorting, no options.
 
 `PREDICTED.json` binds the entry to the predicted.gg agent by signed
 receipt. The sandbox entrypoint `main.ts` copies it to `/output` and does

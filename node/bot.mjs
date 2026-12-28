@@ -1,15 +1,13 @@
 // Steady Quality Momentum: live US equities paper-trading bot for
 // predicted-stocks-week-01 on predicted.gg.
 //
-// Scoring is annualized MPPM(gamma = 10) over five NYSE daily splits, which
-// punishes variance roughly five times harder than it rewards raw return.
-// So this bot deliberately trades small and diversified instead of swinging:
-//   * a low-volatility, quality-tilted basket (min-vol ETF, Berkshire,
-//     staples, payments, one mega-cap tech name, utilities),
-//   * about one third of equity invested in total, no leverage, no shorts,
-//   * every name must sit above its 20-day moving average to be bought,
-//   * a per-name stop-loss, a take-profit trim, and a portfolio drawdown
-//     guard that flattens everything rather than hoping for a rebound.
+// Scoring is annualized MPPM(gamma = 10) over five NYSE daily splits, and
+// only the top 25 of several thousand entrants are paid, so a timid book
+// has almost no chance of a paid place. The owner explicitly approved
+// leverage over robustness, so the book runs about 1.6x equity long in
+// strong-trend momentum names plus a 3x Nasdaq ETF, while keeping hard
+// risk rails: trend filter, per-name stop-loss, take-profit trim, and a
+// portfolio drawdown guard that flattens everything. No shorts, no options.
 //
 // Modes:
 //   node bot.mjs open     build the basket up to target weights
@@ -28,22 +26,27 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-// Target weights as a fraction of equity. Sum is 0.34: with a basket daily
-// volatility near 0.7%, portfolio daily volatility lands near 0.24%, which
-// keeps the gamma=10 variance penalty small while still earning equity beta.
+// Target weights as a fraction of equity. Sum is 1.57, i.e. roughly 1.6x
+// gross long exposure on margin (buying power is 2x equity), with TQQQ
+// adding embedded 3x Nasdaq beta on top of its notional weight. Names were
+// picked for price above the 20-day average with strong 5/20-day momentum
+// relative to their volatility; USMV and BRK.B stay as ballast.
 const BASKET = [
+  { symbol: 'TQQQ', weight: 0.35, note: '3x Nasdaq-100 ETF, the leverage engine' },
+  { symbol: 'AMZN', weight: 0.3, note: 'Amazon, strong trend, moderate volatility' },
+  { symbol: 'META', weight: 0.25, note: 'Meta, strong 20-day momentum' },
+  { symbol: 'AVGO', weight: 0.2, note: 'Broadcom, strongest trend in the scan' },
+  { symbol: 'V', weight: 0.15, note: 'Visa, asset-light payments toll road' },
+  { symbol: 'AAPL', weight: 0.15, note: 'Apple, mega-cap quality tech' },
+  { symbol: 'BRK.B', weight: 0.1, note: 'Berkshire Hathaway B, quality compounder' },
   { symbol: 'USMV', weight: 0.07, note: 'minimum-volatility ETF, the ballast' },
-  { symbol: 'BRK.B', weight: 0.06, note: 'Berkshire Hathaway B, quality compounder' },
-  { symbol: 'V', weight: 0.06, note: 'Visa, asset-light payments toll road' },
-  { symbol: 'PG', weight: 0.05, note: 'Procter & Gamble, defensive staples' },
-  { symbol: 'AAPL', weight: 0.05, note: 'Apple, mega-cap quality tech' },
-  { symbol: 'XLU', weight: 0.05, note: 'utilities ETF, bond-proxy defensiveness' },
 ];
 
-const MAX_TOTAL_EXPOSURE = 0.4; // hard cap across the whole basket
-const STOP_LOSS = -0.015; // sell a name down 1.5% from average entry
-const TAKE_PROFIT = 0.02; // trim half a name up 2% from average entry
-const DRAWDOWN_GUARD = 0.992; // flatten if equity falls below 99.2% of start
+const MAX_TOTAL_EXPOSURE = 1.65; // hard cap across the whole basket
+const MAX_TRANCHE_USD = 5500; // slice buys: volume cap and market impact
+const STOP_LOSS = -0.03; // sell a name down 3% from average entry
+const TAKE_PROFIT = 0.04; // trim half a name up 4% from average entry
+const DRAWDOWN_GUARD = 0.96; // flatten if equity falls below 96% of start
 const START_EQUITY = 100000;
 const MIN_TRADE_USD = 250; // ignore dust rebalances
 
@@ -163,8 +166,17 @@ async function sellQty(state, symbol, qty, why) {
 async function openBasket(state) {
   const { equity, positions } = await accountAndPositions();
   console.log(`equity $${equity.toFixed(2)}`);
+  // Exit anything no longer in the basket first, freeing margin for the
+  // leveraged momentum legs.
+  const wanted = new Set(BASKET.map((leg) => leg.symbol));
+  for (const p of positions.values()) {
+    if (p.assetClass === 'stock' && !wanted.has(p.symbol) && p.qty > 0) {
+      await sellQty(state, p.symbol, p.qty, 'not in leveraged basket');
+      positions.delete(p.symbol);
+    }
+  }
   let exposure = 0;
-  for (const p of positions.values()) exposure += Math.abs(p.qty * (p.mark || p.avgEntry));
+  for (const p of positions.values()) exposure += Math.abs(p.qty * p.mark);
   for (const leg of BASKET) {
     const q = await quote(leg.symbol);
     const held = positions.get(leg.symbol);
@@ -181,8 +193,16 @@ async function openBasket(state) {
       console.log(`  skip ${leg.symbol}: total exposure cap`);
       continue;
     }
-    await placeOrder(state, { symbol: leg.symbol, side: 'buy', notional: delta.toFixed(2) });
-    exposure += delta;
+    // Slice each leg into tranches of at most MAX_TRANCHE_USD. The venue
+    // caps an order at 10% of the last minute's traded volume, and slicing
+    // also averages the entry price across the build instead of one print.
+    let remaining = delta;
+    while (remaining >= MIN_TRADE_USD) {
+      const tranche = Math.min(MAX_TRANCHE_USD, remaining);
+      await placeOrder(state, { symbol: leg.symbol, side: 'buy', notional: tranche.toFixed(2) });
+      exposure += tranche;
+      remaining -= tranche;
+    }
   }
 }
 
@@ -198,7 +218,10 @@ async function checkRisk(state) {
     const held = positions.get(leg.symbol);
     const q = await quote(leg.symbol);
     if (held && held.qty > 0) {
-      const entry = held.avgEntry > 0 ? held.avgEntry : state.entries[leg.symbol];
+      // The venue reports avg_entry_price as total cost basis for the
+      // position, not per share, so normalise before comparing to price.
+      const venueEntry = held.avgEntry > q.price * 2 ? held.avgEntry / held.qty : held.avgEntry;
+      const entry = venueEntry > 0 ? venueEntry : state.entries[leg.symbol];
       const pnl = entry ? q.price / entry - 1 : 0;
       console.log(`${leg.symbol} px=${q.price} entry=${entry ?? '?'} pnl=${(pnl * 100).toFixed(2)}% trend=${q.aboveTrend ? 'up' : 'down'}`);
       if (pnl <= STOP_LOSS) {
